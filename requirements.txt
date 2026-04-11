@@ -1,0 +1,41 @@
+# ── PyTorch (CPU version - safe for 8GB RAM) ──────────────────
+torch
+torchvision
+torchaudio
+
+# ── Hugging Face ───────────────────────────────────────────────
+transformers
+datasets
+tokenizers
+accelerate
+
+# ── LangChain + Vector Database ───────────────────────────────
+langchain
+langchain-community
+faiss-cpu
+
+# ── Embeddings ─────────────────────────────────────────────────
+sentence-transformers
+
+# ── LLM APIs ──────────────────────────────────────────────────
+google-genai
+ollama
+
+# ── Web App ────────────────────────────────────────────────────
+streamlit
+plotly
+gradio
+
+# ── Data Science ──────────────────────────────────────────────
+scikit-learn
+pandas
+numpy
+matplotlib
+seaborn
+
+# ── Utilities ─────────────────────────────────────────────────
+wikipedia
+python-dotenv
+jupyter
+ipykernel
+wandb
