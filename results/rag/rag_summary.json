@@ -1,0 +1,10 @@
+{
+  "run_date": "2026-04-10 21:26:41",
+  "num_questions": 8,
+  "hallucination_rate_no_rag": 0.0,
+  "hallucination_rate_rag": 0.0,
+  "improvement_percentage_points": 0.0,
+  "improvement_percent": 0,
+  "avg_score_no_rag": 0.0318,
+  "avg_score_rag": 0.0535
+}

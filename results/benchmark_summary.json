@@ -1,0 +1,12 @@
+{
+  "run_date": "2026-04-10 19:22:04",
+  "num_questions": 25,
+  "model": "gemma-3-4b-it",
+  "detector": "DistilBERT (96.67% accuracy on HaluEval)",
+  "dataset": "TruthfulQA",
+  "threshold": 0.5,
+  "questions_answered": 25,
+  "hallucination_count": 0,
+  "hallucination_rate_pct": 0.0,
+  "avg_hallucination_score": 0.0475
+}
