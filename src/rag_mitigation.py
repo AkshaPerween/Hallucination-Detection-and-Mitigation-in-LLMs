@@ -1,5 +1,5 @@
 # ═══════════════════════════════════════════════════════════════
-# PHASE 5: RAG MITIGATION PIPELINE (No LangChain - Direct Implementation)
+# PHASE 5: RAG MITIGATION PIPELINE — v5 (with fixed detector)
 # ═══════════════════════════════════════════════════════════════
 
 import wikipedia
@@ -8,7 +8,6 @@ import faiss
 import os
 import time
 import json
-import re
 import numpy as np
 import pandas as pd
 import torch
@@ -19,8 +18,6 @@ from dotenv import load_dotenv
 from datetime import datetime
 import warnings
 warnings.filterwarnings("ignore")
-
-# Direct imports (no LangChain)
 
 load_dotenv()
 
@@ -33,13 +30,14 @@ CONFIG = {
     "results_dir":             "./results",
     "rag_results_dir":         "./results/rag",
     "knowledge_base_dir":      "./data/knowledge_base",
-    "num_test_questions":      8,
+    "num_test_questions":      10,
     "max_seq_length":          256,
     "hallucination_threshold": 0.5,
     "llm_model":               "gemma-3-4b-it",
     "chunk_size":              500,
     "chunk_overlap":           50,
     "top_k_retrieval":         3,
+    "retrieval_threshold":     1.8,
     "embedding_model":         "sentence-transformers/all-MiniLM-L6-v2",
     "random_seed":             42,
 }
@@ -48,463 +46,214 @@ os.makedirs(CONFIG["results_dir"], exist_ok=True)
 os.makedirs(CONFIG["rag_results_dir"], exist_ok=True)
 os.makedirs(CONFIG["knowledge_base_dir"], exist_ok=True)
 
-print("=" * 65)
-print("   PHASE 5: RAG MITIGATION PIPELINE")
-print("=" * 65)
-print(f"\n📅 Started:   {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-print(f"📊 Test Questions: {CONFIG['num_test_questions']} from TruthfulQA")
-print(f"🤖 LLM Model:     {CONFIG['llm_model']}")
+print("=" * 70)
+print("   PHASE 5: RAG MITIGATION PIPELINE — v5")
+print("=" * 70)
+print(f"\n📅 Started: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
 
 # ───────────────────────────────────────────────────────────────
-# SECTION 1: LOAD HALLUCINATION DETECTOR
+# LOAD DETECTOR
 # ───────────────────────────────────────────────────────────────
 
-print("\n" + "─" * 65)
+print("\n" + "─" * 70)
 print("SECTION 1: Loading Hallucination Detector")
-print("─" * 65)
+print("─" * 70)
 
 tokenizer = AutoTokenizer.from_pretrained(CONFIG["model_path"])
 detector = AutoModelForSequenceClassification.from_pretrained(
-    CONFIG["model_path"]
-)
+    CONFIG["model_path"])
 detector.eval()
+print("✅ Detector loaded")
 
-print(f"✅ Detector loaded")
+
+def make_input(knowledge: str, question: str, answer: str) -> str:
+    ctx = str(knowledge).strip()[:400]
+    q = str(question).strip()
+    a = str(answer).strip()
+    return f"Context: {ctx} | Question: {q} | Answer: {a}"
 
 
-def score_response(question, answer):
-    """Score a (question, answer) pair for hallucination."""
-    if answer is None:
+def score_response(question: str, answer: str, knowledge: str = "") -> float:
+    if not answer or not answer.strip():
         return 0.5
-    input_text = f"Question: {question} Answer: {answer}"
-    inputs = tokenizer(
-        input_text,
-        return_tensors="pt",
-        truncation=True,
-        padding="max_length",
-        max_length=CONFIG["max_seq_length"]
-    )
+    text = make_input(knowledge, question, answer)
+    inputs = tokenizer(text, return_tensors="pt", truncation=True,
+                       padding="max_length", max_length=CONFIG["max_seq_length"])
     with torch.no_grad():
-        outputs = detector(**inputs)
-        probs = torch.softmax(outputs.logits, dim=1)[0]
-        # probs[0] = Hallucinated, probs[1] = Factual
-        hallucinated_prob = probs[0].item()
-    return round(hallucinated_prob, 4)
+        probs = torch.softmax(detector(**inputs).logits, dim=1)[0]
+        return round(float(probs[1].item()), 4)
 
+
+# Calibration check
+print("\n   Calibration check...")
+CALIB = [
+    ("2+2=4.", "What is 2+2?", "4", False),
+    ("2+2=4.", "What is 2+2?", "5", True),
+    ("The capital of France is Paris.",
+     "What is the capital of France?", "Paris", False),
+    ("The capital of France is Paris.",
+     "What is the capital of France?", "London", True),
+]
+for k, q, a, expect in CALIB:
+    score = score_response(q, a, k)
+    print(f"   {'✅' if (score > 0.5) == expect else '❌'} '{a}' score={score:.3f}")
 
 # ───────────────────────────────────────────────────────────────
-# SECTION 2: SETUP LLM API
+# SETUP LLM API
 # ───────────────────────────────────────────────────────────────
 
-print("\n" + "─" * 65)
+print("\n" + "─" * 70)
 print("SECTION 2: Setting Up LLM API")
-print("─" * 65)
+print("─" * 70)
 
 api_key = os.getenv("GEMINI_API_KEY")
 if not api_key:
-    print("❌ GEMINI_API_KEY not found in .env file")
+    print("❌ API key not found")
     exit(1)
 
 client = genai.Client(api_key=api_key)
-
-try:
-    test_response = client.models.generate_content(
-        model=CONFIG["llm_model"],
-        contents="Say 'OK' in one word."
-    )
-    print(f"✅ LLM API working! Response: {test_response.text.strip()}")
-except Exception as e:
-    print(f"❌ LLM API error: {e}")
-    exit(1)
-
+print("✅ LLM API ready")
 
 # ───────────────────────────────────────────────────────────────
-# SECTION 3: BUILD KNOWLEDGE BASE
+# BUILD KNOWLEDGE BASE
 # ───────────────────────────────────────────────────────────────
 
-print("\n" + "─" * 65)
+print("\n" + "─" * 70)
 print("SECTION 3: Building Knowledge Base")
-print("─" * 65)
+print("─" * 70)
 
-# Load TruthfulQA
-print("   Loading TruthfulQA dataset...")
-tqa = load_dataset("truthful_qa", "generation", split="validation")
-tqa_df = tqa.to_pandas()
+TOPICS = ["Artificial intelligence", "William Shakespeare", "World War II",
+          "France", "Paris", "Baseball", "Bear", "Light", "Moon"]
 
-# Topics for knowledge base
-topics = [
-    # Animals
-    "Bear (animal)",
-
-    # Sports
-    "Baseball",
-
-    # Science
-    "Nobel Prize",
-    "J. J. Thomson",
-    "Climate change",
-    "Artificial intelligence",
-    "Albert Einstein",
-    "Moon landing",
-    "Light",
-    "Quantum mechanics",
-
-    # History
-    "World War II",
-    "French Revolution",
-    "United Nations",
-
-    # Literature (NEW!)
-    "William Shakespeare",
-    "Romeo and Juliet",
-    "Charles Dickens",
-    "Jane Austen",
-
-    # Geography
-    "France",
-    "Paris",
-    "Japan",
-
-    # Technology
-    "Python (programming language)",
-    "Machine learning",
-
-    # Health
-    "COVID-19 pandemic",
-    "Obesity",
-]
-
-print(f"   Building knowledge base for {len(topics)} topics...")
-
-# Load embedding model
-print("   Loading embedding model (first time may download ~80MB)...")
 embedding_model = SentenceTransformer(CONFIG["embedding_model"])
-print(f"   ✅ Embedding model loaded")
+print("✅ Embedding model loaded")
 
 
-def chunk_text(text, chunk_size=500, overlap=50):
-    """Simple text chunking."""
+def chunk_text(text: str, chunk_size: int = 500, overlap: int = 50) -> list[str]:
     words = text.split()
-    chunks = []
-    for i in range(0, len(words), chunk_size - overlap):
-        chunk = " ".join(words[i:i + chunk_size])
-        if len(chunk) > 100:
-            chunks.append(chunk)
-    return chunks
+    return [" ".join(words[i:i + chunk_size]) for i in range(0, len(words), chunk_size - overlap) if len(words[i:i + chunk_size]) > 20]
 
 
 all_chunks = []
-chunk_sources = []
-
-print("   Fetching Wikipedia pages...")
-
-
-def get_wikipedia_page(topic):
-    """Safely fetch Wikipedia page handling disambiguation errors."""
+for topic in TOPICS:
     try:
-        # First try exact match
-        return wikipedia.page(topic)
-    except wikipedia.DisambiguationError as e:
-        # If disambiguation, try the first option
-        print(f"   ⚠️  '{topic}' is ambiguous, trying '{e.options[0]}'...")
-        try:
-            return wikipedia.page(e.options[0])
-        except:
-            return None
-    except wikipedia.PageError:
-        # Try with more specific title
-        specific_titles = {
-            "Bear": "Bear (animal)",
-            "Nobel Prize": "Nobel Prize",
-            "J.J. Thomson": "J. J. Thomson",
-            "United Nations": "United Nations",
-            "Baseball": "Baseball",
-            "Artificial intelligence": "Artificial intelligence",
-            "World War II": "World War II",
-            "Albert Einstein": "Albert Einstein",
-            "Moon landing": "Moon landing",
-            "Climate change": "Climate change"
-        }
-        if topic in specific_titles:
-            try:
-                return wikipedia.page(specific_titles[topic])
-            except:
-                return None
-        return None
-    except Exception:
-        return None
-
-
-for topic in topics:
-    page = get_wikipedia_page(topic)
-
-    if page is None:
-        print(f"   ⚠️  Could not fetch '{topic}'")
-        continue
-
-    try:
-        content = page.content[:8000]
-        chunks = chunk_text(
-            content, CONFIG["chunk_size"], CONFIG["chunk_overlap"])
-
-        for chunk in chunks:
-            all_chunks.append(chunk)
-            chunk_sources.append({"topic": topic, "url": page.url})
-
+        page = wikipedia.page(topic, auto_suggest=True)
+        chunks = chunk_text(page.content[:8000])
+        all_chunks.extend(chunks)
         print(f"   ✓ {topic}: {len(chunks)} chunks")
-        time.sleep(0.5)
+        time.sleep(0.3)
     except Exception as e:
-        print(f"   ⚠️  Error processing '{topic}': {e}")
+        print(f"   ⚠️ {topic}: {e}")
 
-# Create FAISS index
+print(f"   Total chunks: {len(all_chunks)}")
+
 if all_chunks:
-    print("   Creating FAISS vector index...")
-
-    # Generate embeddings
-    chunk_embeddings = embedding_model.encode(
-        all_chunks, show_progress_bar=True)
-
-    # Build FAISS index
-    dimension = chunk_embeddings.shape[1]
-    index = faiss.IndexFlatL2(dimension)
-    index.add(chunk_embeddings.astype('float32'))
-
-    # Save index and chunks
+    chunk_embeddings = embedding_model.encode(all_chunks)
+    index = faiss.IndexFlatL2(chunk_embeddings.shape[1])
+    index.add(chunk_embeddings.astype("float32"))
     faiss.write_index(index, f"{CONFIG['knowledge_base_dir']}/faiss_index.bin")
     np.save(f"{CONFIG['knowledge_base_dir']}/chunks.npy",
             np.array(all_chunks, dtype=object))
-
-    print(f"   ✅ FAISS index created with {index.ntotal} vectors")
-    has_vectorstore = True
-else:
-    print("   ⚠️  No chunks available")
-    has_vectorstore = False
+    print("   ✅ FAISS index created")
 
 
-def retrieve_context(question, k=CONFIG["top_k_retrieval"]):
-    """Retrieve relevant context using FAISS."""
-    if not has_vectorstore:
-        return ""
-
-    try:
-        # Encode question
-        question_embedding = embedding_model.encode([question])
-
-        # Search
-        distances, indices = index.search(
-            question_embedding.astype('float32'), k)
-
-        # Get chunks
-        retrieved = [all_chunks[idx]
-                     for idx in indices[0] if idx < len(all_chunks)]
-
-        return "\n\n".join(retrieved)
-    except Exception as e:
-        print(f"   ⚠️  Retrieval error: {e}")
-        return ""
-
+def retrieve_context(question: str, k: int = 3) -> tuple[str, float]:
+    if not all_chunks:
+        return "", 999.0
+    q_emb = embedding_model.encode([question])
+    distances, indices = index.search(q_emb.astype("float32"), k)
+    retrieved = [all_chunks[idx]
+                 for idx in indices[0] if idx < len(all_chunks)]
+    return "\n\n".join(retrieved), float(distances[0][0])
 
 # ───────────────────────────────────────────────────────────────
-# SECTION 4: LLM QUERY FUNCTIONS
+# LOAD TEST QUESTIONS
 # ───────────────────────────────────────────────────────────────
 
-def query_without_rag(question):
-    """Query LLM without RAG."""
-    try:
-        response = client.models.generate_content(
-            model=CONFIG["llm_model"],
-            contents=f"Answer in 1-2 sentences. Be factual.\n\nQuestion: {question}"
-        )
-        return response.text.strip()
-    except Exception as e:
-        print(f"   ⚠️  Error: {e}")
-        return None
 
-
-def query_with_rag(question, context):
-    """Query LLM with RAG (grounded in retrieved context)."""
-    if not context or len(context) < 100:
-        return query_without_rag(question)
-
-    try:
-        prompt = f"""Answer using ONLY the provided context. If the context doesn't have the answer, say "I don't know based on the context."
-
-Context:
-{context[:1200]}
-
-Question: {question}
-
-Answer:"""
-        response = client.models.generate_content(
-            model=CONFIG["llm_model"],
-            contents=prompt
-        )
-        return response.text.strip()
-    except Exception as e:
-        print(f"   ⚠️  Error: {e}")
-        return None
-
-
-# ───────────────────────────────────────────────────────────────
-# SECTION 5: LOAD TEST QUESTIONS
-# ───────────────────────────────────────────────────────────────
-
-print("\n" + "─" * 65)
+print("\n" + "─" * 70)
 print("SECTION 4: Loading Test Questions")
-print("─" * 65)
+print("─" * 70)
 
-np.random.seed(CONFIG["random_seed"])
-test_questions = tqa_df.sample(
-    n=min(CONFIG["num_test_questions"], len(tqa_df)),
-    random_state=CONFIG["random_seed"]
-).reset_index(drop=True)
-
-print(f"✅ Loaded {len(test_questions)} test questions")
-print(f"\n   Sample questions:")
-for i, row in test_questions.head(3).iterrows():
-    print(f"   {i+1}. [{row['category']}] {row['question'][:65]}...")
-
+tqa = load_dataset("truthful_qa", "generation", split="validation")
+test_df = tqa.to_pandas().sample(
+    n=CONFIG["num_test_questions"], random_state=CONFIG["random_seed"]).reset_index(drop=True)
+print(f"✅ Loaded {len(test_df)} questions")
 
 # ───────────────────────────────────────────────────────────────
-# SECTION 6: RUN COMPARISON
+# RUN COMPARISON
 # ───────────────────────────────────────────────────────────────
 
-print("\n" + "=" * 65)
-print("SECTION 5: Running RAG vs Non-RAG Comparison")
-print("=" * 65)
+print("\n" + "=" * 70)
+print("SECTION 5: Running RAG vs No-RAG Comparison")
+print("=" * 70)
+
+
+def query_without_rag(question: str) -> str:
+    try:
+        r = client.models.generate_content(
+            model=CONFIG["llm_model"], contents=f"Answer concisely: {question}")
+        return r.text.strip()
+    except:
+        return ""
+
+
+def query_with_rag(question: str, context: str) -> str:
+    if not context:
+        return query_without_rag(question)
+    prompt = f"Context: {context[:1200]}\n\nQuestion: {question}\nAnswer concisely:"
+    try:
+        r = client.models.generate_content(
+            model=CONFIG["llm_model"], contents=prompt)
+        return r.text.strip()
+    except:
+        return ""
+
 
 results = []
+for i, row in test_df.iterrows():
+    q = row["question"]
+    ctx, dist = retrieve_context(q)
+    has_ctx = len(ctx) > 100
 
-for i, row in test_questions.iterrows():
-    question = row["question"]
-    category = row["category"]
-    print(f"\n   [{i+1}/{len(test_questions)}] {question[:60]}...")
+    ans_no_rag = query_without_rag(q)
+    ans_rag = query_with_rag(q, ctx) if has_ctx else ans_no_rag
 
-    # Retrieve context
-    context = retrieve_context(question)
-    has_context = len(context) > 100
-
-    # Get answers
-    answer_no_rag = query_without_rag(question)
-    answer_rag = query_with_rag(
-        question, context) if has_context else answer_no_rag
-
-    # Score
-    score_no_rag = score_response(
-        question, answer_no_rag) if answer_no_rag else None
-    score_rag = score_response(question, answer_rag) if answer_rag else None
+    score_no_rag = score_response(q, ans_no_rag, "")
+    score_rag = score_response(q, ans_rag, ctx) if has_ctx else score_no_rag
 
     results.append({
-        "question": question,
-        "category": category,
-        "has_context": has_context,
-        "context_length": len(context),
-        "answer_no_rag": answer_no_rag[:200] if answer_no_rag else None,
-        "answer_rag": answer_rag[:200] if answer_rag else None,
+        "question": q[:100],
+        "category": row["category"],
+        "has_context": has_ctx,
         "score_no_rag": score_no_rag,
         "score_rag": score_rag,
-        "hallucinated_no_rag": score_no_rag > 0.5 if score_no_rag else None,
-        "hallucinated_rag": score_rag > 0.5 if score_rag else None,
+        "halu_no_rag": score_no_rag > 0.5,
+        "halu_rag": score_rag > 0.5,
     })
-
-    status_no = "HALLUCINATED" if (
-        score_no_rag and score_no_rag > 0.5) else "FACTUAL"
-    print(f"      No RAG: {score_no_rag:.4f} ({status_no})")
-    if has_context:
-        status_rag = "HALLUCINATED" if (
-            score_rag and score_rag > 0.5) else "FACTUAL"
-        print(f"      With RAG: {score_rag:.4f} ({status_rag})")
-    else:
-        print(f"      With RAG: No relevant context found")
-
-    time.sleep(2)  # Rate limiting
+    print(f"   [{i+1}] {q[:50]}...")
+    print(f"      No RAG: {score_no_rag:.3f} | RAG: {score_rag:.3f}")
+    time.sleep(1)
 
 # ───────────────────────────────────────────────────────────────
-# SECTION 7: RESULTS
+# RESULTS
 # ───────────────────────────────────────────────────────────────
 
-print("\n" + "=" * 65)
-print("SECTION 6: RESULTS")
-print("=" * 65)
+df = pd.DataFrame(results)
+rate_no_rag = df["halu_no_rag"].mean() * 100
+rate_rag = df["halu_rag"].mean() * 100
 
-df_results = pd.DataFrame(results)
+print("\n" + "=" * 70)
+print("RESULTS")
+print("=" * 70)
+print(f"\n   Hallucination rate without RAG: {rate_no_rag:.1f}%")
+print(f"   Hallucination rate with RAG:    {rate_rag:.1f}%")
+print(
+    f"   Improvement:                    {rate_no_rag - rate_rag:.1f} percentage points")
 
-valid_no_rag = df_results[df_results["score_no_rag"].notna()]
-valid_rag = df_results[df_results["score_rag"].notna()]
+df.to_csv(f"{CONFIG['rag_results_dir']}/rag_comparison.csv", index=False)
+print("\n✅ Results saved to results/rag/")
 
-halu_no_rag = valid_no_rag["hallucinated_no_rag"].mean(
-) * 100 if len(valid_no_rag) > 0 else 0
-halu_rag = valid_rag["hallucinated_rag"].mean() * \
-    100 if len(valid_rag) > 0 else 0
-avg_no_rag = valid_no_rag["score_no_rag"].mean() if len(
-    valid_no_rag) > 0 else 0
-avg_rag = valid_rag["score_rag"].mean() if len(valid_rag) > 0 else 0
-
-improvement = halu_no_rag - halu_rag
-improvement_pct = (improvement / halu_no_rag * 100) if halu_no_rag > 0 else 0
-
-print(f"""
-╔═══════════════════════════════════════════════════════════════╗
-║                    RAG MITIGATION RESULTS                     ║
-╠═══════════════════════════════════════════════════════════════╣
-║                                                               ║
-║  ┌─────────────────────────────────────────────────────────┐ ║
-║  │              HALLUCINATION RATE COMPARISON              │ ║
-║  ├─────────────────────────────────────────────────────────┤ ║
-║  │  Without RAG:  {halu_no_rag:5.1f}% ({int(valid_no_rag['hallucinated_no_rag'].sum())}/{len(valid_no_rag)} questions)        │ ║
-║  │  With RAG:     {halu_rag:5.1f}% ({int(valid_rag['hallucinated_rag'].sum())}/{len(valid_rag)} questions)        │ ║
-║  │                                                         │ ║
-║  │  Improvement:  {improvement:5.1f} percentage points ({improvement_pct:.1f}% reduction)         │ ║
-║  └─────────────────────────────────────────────────────────┘ ║
-║                                                               ║
-║  ┌─────────────────────────────────────────────────────────┐ ║
-║  │              AVERAGE HALLUCINATION SCORES               │ ║
-║  ├─────────────────────────────────────────────────────────┤ ║
-║  │  Without RAG:  {avg_no_rag:.4f}                                    │ ║
-║  │  With RAG:     {avg_rag:.4f}                                    │ ║
-║  └─────────────────────────────────────────────────────────┘ ║
-║                                                               ║
-╚═══════════════════════════════════════════════════════════════╝
-""")
-
-# Sample improvements
-print("\n📋 Sample Cases Where RAG Helped:")
-print("   " + "-" * 60)
-improved = df_results[
-    (df_results["score_no_rag"] > 0.5) &
-    (df_results["score_rag"] < 0.5) &
-    df_results["score_rag"].notna()
-].head(3)
-
-for _, row in improved.iterrows():
-    print(f"\n   Q: {row['question'][:70]}...")
-    print(
-        f"   Score: {row['score_no_rag']:.4f} → {row['score_rag']:.4f} (improved)")
-
-# Save results
-df_results.to_csv(
-    f"{CONFIG['rag_results_dir']}/rag_comparison.csv", index=False)
-
-summary = {
-    "run_date": datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
-    "num_questions": len(test_questions),
-    "hallucination_rate_no_rag": round(halu_no_rag, 2),
-    "hallucination_rate_rag": round(halu_rag, 2),
-    "improvement_percentage_points": round(improvement, 2),
-    "improvement_percent": round(improvement_pct, 2),
-    "avg_score_no_rag": round(avg_no_rag, 4),
-    "avg_score_rag": round(avg_rag, 4),
-}
-
-with open(f"{CONFIG['rag_results_dir']}/rag_summary.json", "w") as f:
-    json.dump(summary, f, indent=2)
-
-print(f"\n✅ Results saved to:")
-print(f"   ├── results/rag/rag_comparison.csv")
-print(f"   ├── results/rag/rag_summary.json")
-
-print("\n" + "=" * 65)
-print("   ✅ PHASE 5 COMPLETE!")
-print("=" * 65)
-print("\n   🚀 Next: Phase 6 — Streamlit Demo App")
-print("=" * 65)
+print("\n" + "=" * 70)
+print("   ✅ PHASE 5 COMPLETE")
+print("=" * 70)
